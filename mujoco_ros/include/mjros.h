@@ -61,6 +61,11 @@ mjvFigure figcost;
 mjvFigure figtimer;
 mjvFigure figsize;
 mjvFigure figsensor;
+mjvFigure figcontactforce;
+mjvFigure figbasevel;
+mjvFigure figbaseangvel;
+mjvFigure figactionrate;
+mjvFigure figrobotpos;
 
 // OpenGL rendering and UI
 GLFWvidmode vmode;
@@ -93,6 +98,7 @@ struct setting_
     int sensor = 0;
     int fullscreen = 0;
     int vsync = 1;
+    int performance = 1;
     int busywait = 1;
     int realtime = 0;
     int debug = 0;
@@ -175,6 +181,7 @@ const mjuiDef defOption[] =
         {mjITEM_CHECKINT, "Time Check", 1, &settings.timecheck, " #298"},
         {mjITEM_CHECKINT, "Control by UI", 1, &settings.controlui, ""},
         {mjITEM_CHECKINT, "Link info", 1, &settings.link_info, ""},
+        {mjITEM_CHECKINT, "Performance", 2, &settings.performance, ""},
         {mjITEM_END}};
 
 // simulation section of UI
@@ -257,6 +264,18 @@ void profilershow(mjrRect rect);
 void sensorinit(void);
 void sensorupdate(void);
 void sensorshow(mjrRect rect);
+void contactforceinit(void);
+void contactforceupdate(void);
+void contactforceshow(mjrRect rect);
+void basevelinit(void);
+void basevelupdate(void);
+void basevelshow(mjrRect rect);
+void baseangvelinit(void);
+void baseangvelupdate(void);
+void baseangvelshow(mjrRect rect);
+void actionrateinit(void);
+void actionrateupdate(void);
+void actionrateshow(mjrRect rect);
 void infotext(char *title, char *content, double interval);
 void printfield(char *str, void *ptr);
 void watch(void);

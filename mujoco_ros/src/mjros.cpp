@@ -31,6 +31,10 @@ void c_reset()
 
     profilerupdate();
     sensorupdate();
+    contactforceupdate();
+    basevelupdate();
+    baseangvelupdate();
+    actionrateupdate();
     updatesettings();
     if (use_shm)
     {
@@ -345,6 +349,12 @@ void state_publisher()
         std::copy(d->qpos + 7, d->qpos + 40, mj_shm_->pos);
         std::copy(d->qvel + 6, d->qvel + 39, mj_shm_->vel);
         std::copy(d->qacc + 6, d->qacc + 39, mj_shm_->torqueActual);
+        // WH
+        // for (int i = 6; i < 39; i++) {
+        //     mj_shm_->torqueActuator[i - 6] = d->qfrc_actuator[i];
+        // }      
+        std::copy(d->ctrl, d->ctrl+33, mj_shm_->torqueInput);
+        std::copy(d->qfrc_actuator+6, d->qfrc_actuator+39, mj_shm_->torqueActuator);
 
         //memcpy(&mj_shm_->pos, &d->qpos[7], m->na * sizeof(float));
         //memcpy(&mj_shm_->vel, &d->qvel[6], m->na * sizeof(float));
@@ -936,6 +946,705 @@ void sensorshow(mjrRect rect)
     mjr_figure(viewport, &figsensor, &con);
 }
 
+// init contact force figure
+void contactforceinit(void)
+{
+    mjv_defaultFigure(&figcontactforce);
+    figcontactforce.figurergba[3] = 0.5f;
+    figcontactforce.flg_extend = 1;  // don't auto-rescale
+    figcontactforce.flg_barplot = 0;  // line plot, not bar plot
+    figcontactforce.flg_legend = 1;  // show legend
+    figcontactforce.flg_ticklabel[0] = 1;  // show x-axis tick labels
+    figcontactforce.flg_ticklabel[1] = 1;  // show y-axis tick labels
+
+    strcpy(figcontactforce.title, "Contact Forces (Z-axis)");
+    strcpy(figcontactforce.xlabel, "Time (s)");
+    strcpy(figcontactforce.yformat, "%.0f");
+
+    figcontactforce.gridsize[0] = 5;
+    figcontactforce.gridsize[1] = 5;
+
+    figcontactforce.range[0][0] = 0;
+    figcontactforce.range[0][1] = 5;  // 5 seconds of history
+    figcontactforce.range[1][0] = 0;
+    figcontactforce.range[1][1] = 1000;
+
+    // set line colors and legends
+    // Line 0: Left foot - blue
+    figcontactforce.linergb[0][0] = 0.2f;
+    figcontactforce.linergb[0][1] = 0.5f;
+    figcontactforce.linergb[0][2] = 1.0f;
+    strcpy(figcontactforce.linename[0], "Left Foot");
+
+    // Line 1: Right foot - red
+    figcontactforce.linergb[1][0] = 1.0f;
+    figcontactforce.linergb[1][1] = 0.2f;
+    figcontactforce.linergb[1][2] = 0.2f;
+    strcpy(figcontactforce.linename[1], "Right Foot");
+
+    // initialize line data with negative x values
+    for (int i = 0; i < 10; i++) {
+        for (int j = 0; j < mjMAXLINEPNT; j++) {
+            figcontactforce.linedata[i][2*j] = (float)(-j * 0.01);
+            figcontactforce.linedata[i][2*j+1] = 0.0f;
+        }
+        figcontactforce.linepnt[i] = mjMAXLINEPNT;
+    }
+}
+
+// update contact force figure
+void contactforceupdate(void)
+{
+    static const int maxline = 10;
+    const int maxpnt = mjMAXLINEPNT;
+
+    // update time range (5 second sliding window)
+    double time_window = 5.0;
+    figcontactforce.range[0][0] = d->time - time_window;
+    figcontactforce.range[0][1] = d->time;
+
+    // Track contact forces for each geom (organize by left/right foot)
+    double contact_forces[maxline];
+    int contact_count[maxline];
+    for (int i = 0; i < maxline; i++) {
+        contact_forces[i] = 0;
+        contact_count[i] = 0;
+    }
+
+    // Process all contacts - only track foot contacts
+    for (int i = 0; i < d->ncon; i++) {
+        const mjContact* con = &d->contact[i];
+        int adr = con->efc_address;
+
+        if (adr >= 0 && adr < d->nefc) {
+            // Get geom and body names to identify left/right foot
+            int geom1 = con->geom1;
+            int geom2 = con->geom2;
+            const char* geom_name1 = mj_id2name(m, mjOBJ_GEOM, geom1);
+            const char* geom_name2 = mj_id2name(m, mjOBJ_GEOM, geom2);
+
+            // Get body names (more reliable than geom names)
+            int body1 = m->geom_bodyid[geom1];
+            int body2 = m->geom_bodyid[geom2];
+            const char* body_name1 = mj_id2name(m, mjOBJ_BODY, body1);
+            const char* body_name2 = mj_id2name(m, mjOBJ_BODY, body2);
+
+            int line_idx = -1;
+            bool is_foot = false;
+
+            // Check if one geom is ground/floor
+            bool has_ground = false;
+            if ((geom_name1 && (strstr(geom_name1, "ground") || strstr(geom_name1, "floor"))) ||
+                (geom_name2 && (strstr(geom_name2, "ground") || strstr(geom_name2, "floor")))) {
+                has_ground = true;
+            }
+
+            // Check body names for left/right foot (supports "L_Foot_Link" and "R_Foot_Link" patterns)
+            if (has_ground && body_name1) {
+                // Check for left foot: "left", "Left", "L_", "l_"
+                if (strstr(body_name1, "left") || strstr(body_name1, "Left") || strstr(body_name1, "LEFT") ||
+                    strstr(body_name1, "L_") || strstr(body_name1, "l_")) {
+                    if (strstr(body_name1, "foot") || strstr(body_name1, "Foot") || strstr(body_name1, "FOOT") ||
+                        strstr(body_name1, "ankle") || strstr(body_name1, "Ankle") ||
+                        strstr(body_name1, "toe") || strstr(body_name1, "Toe") ||
+                        strstr(body_name1, "Link") || strstr(body_name1, "link")) {
+                        line_idx = 0;  // Left foot
+                        is_foot = true;
+                    }
+                }
+                // Check for right foot: "right", "Right", "R_", "r_"
+                else if (strstr(body_name1, "right") || strstr(body_name1, "Right") || strstr(body_name1, "RIGHT") ||
+                         strstr(body_name1, "R_") || strstr(body_name1, "r_")) {
+                    if (strstr(body_name1, "foot") || strstr(body_name1, "Foot") || strstr(body_name1, "FOOT") ||
+                        strstr(body_name1, "ankle") || strstr(body_name1, "Ankle") ||
+                        strstr(body_name1, "toe") || strstr(body_name1, "Toe") ||
+                        strstr(body_name1, "Link") || strstr(body_name1, "link")) {
+                        line_idx = 1;  // Right foot
+                        is_foot = true;
+                    }
+                }
+            }
+
+            // Check body2 if not found in body1
+            if (has_ground && !is_foot && body_name2) {
+                // Check for left foot
+                if (strstr(body_name2, "left") || strstr(body_name2, "Left") || strstr(body_name2, "LEFT") ||
+                    strstr(body_name2, "L_") || strstr(body_name2, "l_")) {
+                    if (strstr(body_name2, "foot") || strstr(body_name2, "Foot") || strstr(body_name2, "FOOT") ||
+                        strstr(body_name2, "ankle") || strstr(body_name2, "Ankle") ||
+                        strstr(body_name2, "toe") || strstr(body_name2, "Toe") ||
+                        strstr(body_name2, "Link") || strstr(body_name2, "link")) {
+                        line_idx = 0;  // Left foot
+                        is_foot = true;
+                    }
+                }
+                // Check for right foot
+                else if (strstr(body_name2, "right") || strstr(body_name2, "Right") || strstr(body_name2, "RIGHT") ||
+                         strstr(body_name2, "R_") || strstr(body_name2, "r_")) {
+                    if (strstr(body_name2, "foot") || strstr(body_name2, "Foot") || strstr(body_name2, "FOOT") ||
+                        strstr(body_name2, "ankle") || strstr(body_name2, "Ankle") ||
+                        strstr(body_name2, "toe") || strstr(body_name2, "Toe") ||
+                        strstr(body_name2, "Link") || strstr(body_name2, "link")) {
+                        line_idx = 1;  // Right foot
+                        is_foot = true;
+                    }
+                }
+            }
+
+            // Calculate contact force in world Z-axis
+            if (is_foot && line_idx >= 0) {
+                // Get normal force magnitude (first component of constraint force)
+                double normal_force = d->efc_force[adr];
+
+                // Transform to world coordinates: multiply by contact normal (pointing into geom2)
+                // Contact frame: normal is Z-axis, pointing from geom1 to geom2
+                double force_z = normal_force * con->frame[2];  // frame[2] is Z-component of normal in world
+
+                // Use absolute value to always get positive ground reaction force
+                force_z = mju_abs(force_z);
+
+                if (force_z > 0.01) {  // Small threshold to ignore numerical noise
+                    contact_forces[line_idx] += force_z;
+                    contact_count[line_idx]++;
+                }
+            }
+        }
+    }
+
+    // Update graph lines with aggregated forces
+    for (int n = 0; n < maxline; n++) {
+        // shift existing data points backward
+        int pnt = mjMIN(maxpnt, figcontactforce.linepnt[n] + 1);
+        for (int i = pnt - 1; i > 0; i--) {
+            figcontactforce.linedata[n][2*i] = figcontactforce.linedata[n][2*i - 2];
+            figcontactforce.linedata[n][2*i + 1] = figcontactforce.linedata[n][2*i - 1];
+        }
+
+        // add new data point at front
+        figcontactforce.linedata[n][0] = (float)(d->time);
+        figcontactforce.linedata[n][1] = (float)(contact_forces[n]);
+        figcontactforce.linepnt[n] = pnt;
+    }
+}
+
+// show contact force figure
+void contactforceshow(mjrRect rect)
+{
+    int width = settings.profiler ? rect.width/3 : rect.width/4;
+
+    mjrRect viewport = {
+        rect.left + rect.width - width,
+        rect.bottom + rect.height/4,  // third position (3rd graph)
+        width,
+        rect.height/4
+    };
+    mjr_figure(viewport, &figcontactforce, &con);
+}
+
+// init base linear velocity figure
+void basevelinit(void)
+{
+    mjv_defaultFigure(&figbasevel);
+    figbasevel.figurergba[3] = 0.5f;
+    figbasevel.flg_extend = 1;  // auto-rescale
+    figbasevel.flg_barplot = 0;  // line plot, not bar plot
+    figbasevel.flg_legend = 1;  // show legend
+    figbasevel.flg_ticklabel[0] = 1;  // show x-axis tick labels
+    figbasevel.flg_ticklabel[1] = 1;  // show y-axis tick labels
+
+    strcpy(figbasevel.title, "Base Linear Velocity");
+    strcpy(figbasevel.xlabel, "Time (s)");
+    strcpy(figbasevel.yformat, "%.2f");
+
+    figbasevel.gridsize[0] = 5;
+    figbasevel.gridsize[1] = 5;
+
+    figbasevel.range[0][0] = 0;
+    figbasevel.range[0][1] = 5;  // 5 seconds of history
+    figbasevel.range[1][0] = -2.0;
+    figbasevel.range[1][1] = 2.0;
+
+    // set line colors for X, Y, Z components
+    // X: Red, Y: Green, Z: Blue
+    figbasevel.linergb[0][0] = 1.0f;  // X - red
+    figbasevel.linergb[0][1] = 0.2f;
+    figbasevel.linergb[0][2] = 0.2f;
+    strcpy(figbasevel.linename[0], "Vx");
+
+    figbasevel.linergb[1][0] = 0.2f;  // Y - green
+    figbasevel.linergb[1][1] = 1.0f;
+    figbasevel.linergb[1][2] = 0.2f;
+    strcpy(figbasevel.linename[1], "Vy");
+
+    figbasevel.linergb[2][0] = 0.2f;  // Z - blue
+    figbasevel.linergb[2][1] = 0.5f;
+    figbasevel.linergb[2][2] = 1.0f;
+    strcpy(figbasevel.linename[2], "Vz");
+
+    // initialize line data with negative x values
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < mjMAXLINEPNT; j++) {
+            figbasevel.linedata[i][2*j] = (float)(-j * 0.01);
+            figbasevel.linedata[i][2*j+1] = 0.0f;
+        }
+        figbasevel.linepnt[i] = mjMAXLINEPNT;
+    }
+}
+
+// update base linear velocity figure
+void basevelupdate(void)
+{
+    const int maxpnt = mjMAXLINEPNT;
+
+    // update time range (5 second sliding window)
+    double time_window = 5.0;
+    figbasevel.range[0][0] = d->time - time_window;
+    figbasevel.range[0][1] = d->time;
+
+    // The base body is typically body 1 (body 0 is world)
+    // Its velocity starts at qvel[0:3] for linear velocity (vx, vy, vz)
+    // For floating base robots, qvel starts with base velocities
+    // qvel[0:3] = linear velocity (vx, vy, vz)
+    // qvel[3:6] = angular velocity (wx, wy, wz)
+
+    for (int n = 0; n < 3; n++) {  // X, Y, Z components
+        // shift existing data points backward
+        int pnt = mjMIN(maxpnt, figbasevel.linepnt[n] + 1);
+        for (int i = pnt - 1; i > 0; i--) {
+            figbasevel.linedata[n][2*i] = figbasevel.linedata[n][2*i - 2];
+            figbasevel.linedata[n][2*i + 1] = figbasevel.linedata[n][2*i - 1];
+        }
+
+        // add new data point at front
+        figbasevel.linedata[n][0] = (float)(d->time);
+        figbasevel.linedata[n][1] = (float)(d->qvel[n]);  // vx, vy, vz
+        figbasevel.linepnt[n] = pnt;
+    }
+}
+
+
+// show base linear velocity figure
+void basevelshow(mjrRect rect)
+{
+    int width = settings.profiler ? rect.width/3 : rect.width/4;
+
+    mjrRect viewport = {
+        rect.left + rect.width - width,
+        rect.bottom + 3*rect.height/4,  // top position (1st graph)
+        width,
+        rect.height/4
+    };
+    mjr_figure(viewport, &figbasevel, &con);
+}
+
+// init base angular velocity figure
+void baseangvelinit(void)
+{
+    mjv_defaultFigure(&figbaseangvel);
+    figbaseangvel.figurergba[3] = 0.5f;
+    figbaseangvel.flg_extend = 1;  // auto-rescale
+    figbaseangvel.flg_barplot = 0;  // line plot, not bar plot
+    figbaseangvel.flg_legend = 1;  // show legend
+    figbaseangvel.flg_ticklabel[0] = 1;  // show x-axis tick labels
+    figbaseangvel.flg_ticklabel[1] = 1;  // show y-axis tick labels
+
+    strcpy(figbaseangvel.title, "Base Angular Velocity");
+    strcpy(figbaseangvel.xlabel, "Time (s)");
+    strcpy(figbaseangvel.yformat, "%.2f");
+
+    figbaseangvel.gridsize[0] = 5;
+    figbaseangvel.gridsize[1] = 5;
+
+    figbaseangvel.range[0][0] = 0;
+    figbaseangvel.range[0][1] = 5;  // 5 seconds of history
+    figbaseangvel.range[1][0] = -5.0;
+    figbaseangvel.range[1][1] = 5.0;
+
+    // set line colors for roll, pitch, yaw rates
+    // Roll: Red, Pitch: Green, Yaw: Blue
+    figbaseangvel.linergb[0][0] = 1.0f;  // Roll - red
+    figbaseangvel.linergb[0][1] = 0.2f;
+    figbaseangvel.linergb[0][2] = 0.2f;
+    strcpy(figbaseangvel.linename[0], "Wx (Roll)");
+
+    figbaseangvel.linergb[1][0] = 0.2f;  // Pitch - green
+    figbaseangvel.linergb[1][1] = 1.0f;
+    figbaseangvel.linergb[1][2] = 0.2f;
+    strcpy(figbaseangvel.linename[1], "Wy (Pitch)");
+
+    figbaseangvel.linergb[2][0] = 0.2f;  // Yaw - blue
+    figbaseangvel.linergb[2][1] = 0.5f;
+    figbaseangvel.linergb[2][2] = 1.0f;
+    strcpy(figbaseangvel.linename[2], "Wz (Yaw)");
+
+    // initialize line data with negative x values
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < mjMAXLINEPNT; j++) {
+            figbaseangvel.linedata[i][2*j] = (float)(-j * 0.01);
+            figbaseangvel.linedata[i][2*j+1] = 0.0f;
+        }
+        figbaseangvel.linepnt[i] = mjMAXLINEPNT;
+    }
+}
+
+// update base angular velocity figure
+void baseangvelupdate(void)
+{
+    const int maxpnt = mjMAXLINEPNT;
+
+    // update time range (5 second sliding window)
+    double time_window = 5.0;
+    figbaseangvel.range[0][0] = d->time - time_window;
+    figbaseangvel.range[0][1] = d->time;
+
+    // For floating base robots, qvel starts with base velocities
+    // qvel[0:3] = linear velocity (vx, vy, vz)
+    // qvel[3:6] = angular velocity (wx, wy, wz)
+
+    for (int n = 0; n < 3; n++) {  // Roll, Pitch, Yaw rates
+        // shift existing data points backward
+        int pnt = mjMIN(maxpnt, figbaseangvel.linepnt[n] + 1);
+        for (int i = pnt - 1; i > 0; i--) {
+            figbaseangvel.linedata[n][2*i] = figbaseangvel.linedata[n][2*i - 2];
+            figbaseangvel.linedata[n][2*i + 1] = figbaseangvel.linedata[n][2*i - 1];
+        }
+
+        // add new data point at front
+        figbaseangvel.linedata[n][0] = (float)(d->time);
+        figbaseangvel.linedata[n][1] = (float)(d->qvel[3 + n]);  // wx, wy, wz
+        figbaseangvel.linepnt[n] = pnt;
+    }
+}
+
+// show base angular velocity figure
+void baseangvelshow(mjrRect rect)
+{
+    int width = settings.profiler ? rect.width/3 : rect.width/4;
+
+    mjrRect viewport = {
+        rect.left + rect.width - width,
+        rect.bottom + 2*rect.height/4,  // second position (2nd graph)
+        width,
+        rect.height/4
+    };
+    mjr_figure(viewport, &figbaseangvel, &con);
+}
+
+// init action rate figure (for detecting vibrations)
+void actionrateinit(void)
+{
+    mjv_defaultFigure(&figactionrate);
+    figactionrate.figurergba[3] = 0.5f;
+    figactionrate.flg_extend = 1;  // don't auto-rescale
+    figactionrate.flg_barplot = 0;  // line plot, not bar plot
+    figactionrate.flg_symmetric = 1;  // symmetric y-axis around 0
+    figactionrate.flg_legend = 1;  // show legend
+    figactionrate.flg_ticklabel[0] = 1;  // show x-axis tick labels
+    figactionrate.flg_ticklabel[1] = 1;  // show y-axis tick labels
+
+    strcpy(figactionrate.title, "Action Rate (Vibration) - OK");
+    strcpy(figactionrate.xlabel, "Time (s)");
+    strcpy(figactionrate.yformat, "%.1f");
+
+    figactionrate.gridsize[0] = 5;
+    figactionrate.gridsize[1] = 5;
+
+    figactionrate.range[0][0] = 0;
+    figactionrate.range[0][1] = 5;  // 5 seconds of history
+    figactionrate.range[1][0] = -100;
+    figactionrate.range[1][1] = 100;
+
+    // set line colors (same as action graph for consistency)
+    const float colors[10][3] = {
+        {1.0f, 0.2f, 0.2f},  // red
+        {0.2f, 0.5f, 1.0f},  // blue
+        {0.2f, 1.0f, 0.2f},  // green
+        {1.0f, 1.0f, 0.2f},  // yellow
+        {1.0f, 0.2f, 1.0f},  // magenta
+        {0.2f, 1.0f, 1.0f},  // cyan
+        {1.0f, 0.6f, 0.2f},  // orange
+        {0.6f, 0.2f, 1.0f},  // purple
+        {0.5f, 0.5f, 0.5f},  // gray
+        {1.0f, 0.8f, 0.6f},  // tan
+    };
+
+    for (int i = 0; i < 10; i++) {
+        figactionrate.linergb[i][0] = colors[i][0];
+        figactionrate.linergb[i][1] = colors[i][1];
+        figactionrate.linergb[i][2] = colors[i][2];
+
+        // set default legend names
+        char name[30];
+        snprintf(name, sizeof(name), "Actuator %d Rate", i);
+        strcpy(figactionrate.linename[i], name);
+    }
+
+    // initialize line data with negative x values
+    for (int i = 0; i < 10; i++) {
+        for (int j = 0; j < mjMAXLINEPNT; j++) {
+            figactionrate.linedata[i][2*j] = (float)(-j * 0.01);
+            figactionrate.linedata[i][2*j+1] = 0.0f;
+        }
+        figactionrate.linepnt[i] = mjMAXLINEPNT;
+    }
+}
+
+// update action rate figure (derivative of actions)
+void actionrateupdate(void)
+{
+    static const int maxline = 10;
+    const int maxpnt = mjMAXLINEPNT;
+    static std::vector<double> ctrl_prev(maxline, 0.0);
+    static std::vector<double> rate_filtered(maxline, 0.0);  // filtered rate for smoothing
+    static double time_prev = 0.0;
+    static bool initialized = false;
+
+    // update time range (5 second sliding window)
+    double time_window = 5.0;
+    figactionrate.range[0][0] = d->time - time_window;
+    figactionrate.range[0][1] = d->time;
+
+    // compute time delta
+    double dt = d->time - time_prev;
+    if (dt < 1e-6) dt = m->opt.timestep;  // use model timestep if too small
+
+    // initialize on first call
+    if (!initialized) {
+        ctrl_prev.resize(m->nu, 0.0);
+        rate_filtered.resize(m->nu, 0.0);
+        for (int i = 0; i < m->nu; i++) {
+            ctrl_prev[i] = d->ctrl[i];
+            rate_filtered[i] = 0.0;
+        }
+        time_prev = d->time;
+        initialized = true;
+        return;
+    }
+
+    // Vibration detection thresholds
+    const double VIBRATION_WARNING_THRESHOLD = 50.0;  // warning level
+    const double VIBRATION_CRITICAL_THRESHOLD = 100.0; // critical level
+
+    // Track vibrating actuators
+    bool has_warning = false;
+    bool has_critical = false;
+    char vibrating_actuators[256] = "";
+    int vibration_count = 0;
+
+    // update each actuator's rate line
+    int dim_action = mjMIN(m->nu, maxline);
+    for (int n = 0; n < dim_action; n++) {
+        // update legend with actuator name
+        const char* actuator_name = mj_id2name(m, mjOBJ_ACTUATOR, n);
+        if (actuator_name) {
+            char name[50];
+            snprintf(name, sizeof(name), "%s (rate)", actuator_name);
+            strcpy(figactionrate.linename[n], name);
+        }
+
+        // compute action rate (derivative)
+        double action_rate_raw = (d->ctrl[n] - ctrl_prev[n]) / dt;
+
+        // Apply simple exponential smoothing to reduce numerical noise
+        double alpha = 0.3;  // smoothing factor
+        double action_rate = alpha * action_rate_raw + (1.0 - alpha) * rate_filtered[n];
+        rate_filtered[n] = action_rate;
+
+        // Threshold very small rates to zero (reduces visual noise from numerical errors)
+        if (mju_abs(action_rate) < 0.1) {
+            action_rate = 0.0;
+        }
+
+        // Vibration detection
+        double abs_rate = mju_abs(action_rate);
+        if (abs_rate > VIBRATION_CRITICAL_THRESHOLD) {
+            has_critical = true;
+            if (vibration_count > 0) strncat(vibrating_actuators, ", ", sizeof(vibrating_actuators) - strlen(vibrating_actuators) - 1);
+            if (actuator_name) {
+                strncat(vibrating_actuators, actuator_name, sizeof(vibrating_actuators) - strlen(vibrating_actuators) - 1);
+            } else {
+                char idx[16];
+                snprintf(idx, sizeof(idx), "#%d", n);
+                strncat(vibrating_actuators, idx, sizeof(vibrating_actuators) - strlen(vibrating_actuators) - 1);
+            }
+            vibration_count++;
+        } else if (abs_rate > VIBRATION_WARNING_THRESHOLD) {
+            has_warning = true;
+        }
+
+        // shift existing data points backward
+        int pnt = mjMIN(maxpnt, figactionrate.linepnt[n] + 1);
+        for (int i = pnt - 1; i > 0; i--) {
+            figactionrate.linedata[n][2*i] = figactionrate.linedata[n][2*i - 2];
+            figactionrate.linedata[n][2*i + 1] = figactionrate.linedata[n][2*i - 1];
+        }
+
+        // add new data point at front
+        figactionrate.linedata[n][0] = (float)(d->time);
+        figactionrate.linedata[n][1] = (float)(action_rate);
+        figactionrate.linepnt[n] = pnt;
+
+        // save current control for next iteration
+        ctrl_prev[n] = d->ctrl[n];
+    }
+
+    // Update title based on vibration level
+    if (has_critical) {
+        char title[128];
+        snprintf(title, sizeof(title), "Action Rate - VIBRATION! [%s]", vibrating_actuators);
+        strcpy(figactionrate.title, title);
+        // Change background color to red for critical vibration
+        figactionrate.figurergba[0] = 0.8f;
+        figactionrate.figurergba[1] = 0.2f;
+        figactionrate.figurergba[2] = 0.2f;
+        figactionrate.figurergba[3] = 0.7f;
+    } else if (has_warning) {
+        strcpy(figactionrate.title, "Action Rate - Warning (High Rate)");
+        // Change background color to yellow for warning
+        figactionrate.figurergba[0] = 0.8f;
+        figactionrate.figurergba[1] = 0.8f;
+        figactionrate.figurergba[2] = 0.2f;
+        figactionrate.figurergba[3] = 0.6f;
+    } else {
+        strcpy(figactionrate.title, "Action Rate (Vibration) - OK");
+        // Normal background color
+        figactionrate.figurergba[0] = 0.2f;
+        figactionrate.figurergba[1] = 0.2f;
+        figactionrate.figurergba[2] = 0.2f;
+        figactionrate.figurergba[3] = 0.5f;
+    }
+
+    time_prev = d->time;
+}
+
+// show action rate figure
+void actionrateshow(mjrRect rect)
+{
+    int width = settings.profiler ? rect.width/3 : rect.width/4;
+
+    // Position on the right side, bottom third (same column as other performance graphs)
+    mjrRect viewport = {
+        rect.left + rect.width - width,  // right side
+        rect.bottom,                      // bottom
+        width,
+        rect.height/4
+    };
+    mjr_figure(viewport, &figactionrate, &con);
+}
+
+// init robot position figure (global position X, Y, Z)
+void robotposinit(void)
+{
+    mjv_defaultFigure(&figrobotpos);
+    figrobotpos.figurergba[3] = 0.5f;
+    figrobotpos.flg_extend = 1;  // auto-rescale
+    figrobotpos.flg_barplot = 0;  // line plot, not bar plot
+    figrobotpos.flg_legend = 1;  // show legend
+    figrobotpos.flg_ticklabel[0] = 1;  // show x-axis tick labels
+    figrobotpos.flg_ticklabel[1] = 1;  // show y-axis tick labels
+
+    strcpy(figrobotpos.title, "Robot Global Position");
+    strcpy(figrobotpos.xlabel, "Time (s)");
+    strcpy(figrobotpos.yformat, "%.2f");
+
+    figrobotpos.gridsize[0] = 5;
+    figrobotpos.gridsize[1] = 5;
+
+    figrobotpos.range[0][0] = 0;
+    figrobotpos.range[0][1] = 5;  // 5 seconds of history
+    figrobotpos.range[1][0] = -1.0;
+    figrobotpos.range[1][1] = 1.0;
+
+    // set line colors for X, Y, Z components
+    // X: Red, Y: Green, Z: Blue
+    figrobotpos.linergb[0][0] = 1.0f;  // X - red
+    figrobotpos.linergb[0][1] = 0.2f;
+    figrobotpos.linergb[0][2] = 0.2f;
+    strcpy(figrobotpos.linename[0], "X");
+
+    figrobotpos.linergb[1][0] = 0.2f;  // Y - green
+    figrobotpos.linergb[1][1] = 1.0f;
+    figrobotpos.linergb[1][2] = 0.2f;
+    strcpy(figrobotpos.linename[1], "Y");
+
+    figrobotpos.linergb[2][0] = 0.2f;  // Z - blue
+    figrobotpos.linergb[2][1] = 0.5f;
+    figrobotpos.linergb[2][2] = 1.0f;
+    strcpy(figrobotpos.linename[2], "Z");
+
+    // initialize line data with negative x values
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < mjMAXLINEPNT; j++) {
+            figrobotpos.linedata[i][2*j] = (float)(-j * 0.01);
+            figrobotpos.linedata[i][2*j+1] = 0.0f;
+        }
+        figrobotpos.linepnt[i] = mjMAXLINEPNT;
+    }
+}
+
+// update robot position figure with current global position
+void robotposupdate(void)
+{
+    const int maxpnt = mjMAXLINEPNT;
+
+    // update time range (5 second sliding window)
+    double time_window = 5.0;
+    figrobotpos.range[0][0] = d->time - time_window;
+    figrobotpos.range[0][1] = d->time;
+
+    // The base body is typically body 1 (body 0 is world)
+    // Its position is at qpos[0:3] for (x, y, z)
+    // Alternatively, we can use d->xpos which contains the global position of all bodies
+    // d->xpos[3*body_id + 0/1/2] gives X/Y/Z position of body
+    // For floating base robots, body 1 is usually the base/torso
+
+    for (int n = 0; n < 3; n++) {  // X, Y, Z components
+        // shift existing data points backward
+        int pnt = mjMIN(maxpnt, figrobotpos.linepnt[n] + 1);
+        for (int i = pnt - 1; i > 0; i--) {
+            figrobotpos.linedata[n][2*i] = figrobotpos.linedata[n][2*i - 2];
+            figrobotpos.linedata[n][2*i + 1] = figrobotpos.linedata[n][2*i - 1];
+        }
+
+        // add new data point at front
+        figrobotpos.linedata[n][0] = (float)(d->time);
+        // Use qpos[0:3] for base position (x, y, z)
+        figrobotpos.linedata[n][1] = (float)(d->qpos[n]);
+        figrobotpos.linepnt[n] = pnt;
+    }
+}
+
+// show robot position figure
+void robotposshow(mjrRect rect)
+{
+    int width = settings.profiler ? rect.width/3 : rect.width/4;
+
+    // Position on the left side, top position (opposite side from velocity graphs)
+    mjrRect viewport = {
+        rect.left,  // left side
+        rect.bottom + 3*rect.height/4,  // top position
+        width,
+        rect.height/4
+    };
+    mjr_figure(viewport, &figrobotpos, &con);
+    
+    // Display current XYZ position values as text overlay
+    if (m && d) {
+        char pos_text[200];
+        sprintf(pos_text, "X: %.3f\nY: %.3f\nZ: %.3f", 
+                d->qpos[0], d->qpos[1], d->qpos[2]);
+        
+        // Create a small rectangle for text overlay at top-left inside the graph
+        mjrRect text_rect = {
+            viewport.left + 75,  // left side with small margin
+            viewport.bottom + viewport.height - 115, // top of graph
+            120,
+            60
+        };
+        mjr_overlay(mjFONT_NORMAL, mjGRID_TOPLEFT, text_rect, "Position", pos_text, &con);
+    }
+}
+
 // prepare info text
 void infotext(char *title, char *content, double interval)
 {
@@ -1366,11 +2075,16 @@ void alignscale(void)
     // autoscale
     cam.lookat[0] = m->stat.center[0];
     cam.lookat[1] = m->stat.center[1];
-    cam.lookat[2] = m->stat.center[2];
-    cam.distance = 1.5 * m->stat.extent;
-
+    cam.lookat[2] = m->stat.center[2] ;
+    cam.distance =4.5;// * m->stat.extent;
+    // mujoco camera
+    cam.type = mjCAMERA_TRACKING;
+    cam.trackbodyid = 0;
+    cam.fixedcamid = -1;
+    cam.azimuth  = 150.;
+    cam.elevation = -15.;
     // set to free camera
-    cam.type = mjCAMERA_FREE;
+    // cam.type = mjCAMERA_FREE;
 }
 
 // copy qpos to clipboard as key
@@ -1783,6 +2497,11 @@ void uiEvent(mjuiState *state)
                 mj_step(m, d);
                 profilerupdate();
                 sensorupdate();
+                robotposupdate();
+                contactforceupdate();
+                basevelupdate();
+                baseangvelupdate();
+                actionrateupdate();
                 updatesettings();
             }
             break;
@@ -1797,6 +2516,11 @@ void uiEvent(mjuiState *state)
                 m->opt.timestep = -m->opt.timestep;
                 profilerupdate();
                 sensorupdate();
+                robotposupdate();
+                contactforceupdate();
+                basevelupdate();
+                baseangvelupdate();
+                actionrateupdate();
                 updatesettings();
             }
             break;
@@ -1812,6 +2536,10 @@ void uiEvent(mjuiState *state)
                 }
                 profilerupdate();
                 sensorupdate();
+                contactforceupdate();
+                basevelupdate();
+                baseangvelupdate();
+                actionrateupdate();
                 updatesettings();
             }
             break;
@@ -1829,6 +2557,10 @@ void uiEvent(mjuiState *state)
                 m->opt.timestep = -m->opt.timestep;
                 profilerupdate();
                 sensorupdate();
+                contactforceupdate();
+                basevelupdate();
+                baseangvelupdate();
+                actionrateupdate();
                 updatesettings();
             }
             break;
@@ -2115,6 +2847,15 @@ void prepare(void)
     if (settings.sensor && settings.run)
         sensorupdate();
 
+    // update new figures (performance graphs) - only when enabled and running
+    if (settings.performance && settings.run) {
+        robotposupdate();
+        contactforceupdate();
+        basevelupdate();
+        baseangvelupdate();
+        actionrateupdate();
+    }
+
     // clear timers once profiler info has been copied
     cleartimers();
 }
@@ -2190,6 +2931,15 @@ void render(GLFWwindow *window)
     // show sensor
     if (settings.sensor)
         sensorshow(smallrect);
+
+    // show new custom figures (performance graphs)
+    if (settings.performance) {
+        robotposshow(rect);
+        basevelshow(rect);
+        baseangvelshow(rect);
+        contactforceshow(rect);
+        actionrateshow(rect);
+    }
 
     if (settings.run && settings.link_info)
     {
@@ -2374,6 +3124,11 @@ void init()
 
     profilerinit();
     sensorinit();
+    contactforceinit();
+    basevelinit();
+    baseangvelinit();
+    actionrateinit();
+    robotposinit();
 
     // make empty scene
     mjv_defaultScene(&scn);
