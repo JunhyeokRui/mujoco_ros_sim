@@ -1543,7 +1543,7 @@ void robotposinit(void)
     figrobotpos.flg_ticklabel[0] = 1;  // show x-axis tick labels
     figrobotpos.flg_ticklabel[1] = 1;  // show y-axis tick labels
 
-    strcpy(figrobotpos.title, "Robot Global Position");
+    strcpy(figrobotpos.title, "Robot Global Position & Yaw");
     strcpy(figrobotpos.xlabel, "Time (s)");
     strcpy(figrobotpos.yformat, "%.2f");
 
@@ -1552,8 +1552,8 @@ void robotposinit(void)
 
     figrobotpos.range[0][0] = 0;
     figrobotpos.range[0][1] = 5;  // 5 seconds of history
-    figrobotpos.range[1][0] = -1.0;
-    figrobotpos.range[1][1] = 1.0;
+    figrobotpos.range[1][0] = -3.5;  // Extended range to accommodate yaw (radians, ~-π to π)
+    figrobotpos.range[1][1] = 3.5;
 
     // set line colors for X, Y, Z components
     // X: Red, Y: Green, Z: Blue
@@ -1572,8 +1572,13 @@ void robotposinit(void)
     figrobotpos.linergb[2][2] = 1.0f;
     strcpy(figrobotpos.linename[2], "Z");
 
+    figrobotpos.linergb[3][0] = 1.0f;  // Yaw - magenta/purple
+    figrobotpos.linergb[3][1] = 0.0f;
+    figrobotpos.linergb[3][2] = 1.0f;
+    strcpy(figrobotpos.linename[3], "Yaw");
+
     // initialize line data with negative x values
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {  // Now 4 lines: X, Y, Z, Yaw
         for (int j = 0; j < mjMAXLINEPNT; j++) {
             figrobotpos.linedata[i][2*j] = (float)(-j * 0.01);
             figrobotpos.linedata[i][2*j+1] = 0.0f;
@@ -1594,6 +1599,7 @@ void robotposupdate(void)
 
     // The base body is typically body 1 (body 0 is world)
     // Its position is at qpos[0:3] for (x, y, z)
+    // Orientation is at qpos[3:7] as quaternion (w, x, y, z)
     // Alternatively, we can use d->xpos which contains the global position of all bodies
     // d->xpos[3*body_id + 0/1/2] gives X/Y/Z position of body
     // For floating base robots, body 1 is usually the base/torso
@@ -1612,6 +1618,31 @@ void robotposupdate(void)
         figrobotpos.linedata[n][1] = (float)(d->qpos[n]);
         figrobotpos.linepnt[n] = pnt;
     }
+
+    // Update yaw (z-axis rotation) from quaternion
+    // Quaternion is stored in qpos[3:7] as (w, x, y, z)
+    // Yaw = atan2(2*(w*z + x*y), 1 - 2*(y*y + z*z))
+    if (m->nq >= 7) {  // Check if we have quaternion (floating base)
+        double w = d->qpos[3];
+        double x = d->qpos[4];
+        double y = d->qpos[5];
+        double z = d->qpos[6];
+        
+        // Compute yaw from quaternion
+        double yaw = atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z));
+        
+        // Update yaw line (index 3)
+        int n = 3;
+        int pnt = mjMIN(maxpnt, figrobotpos.linepnt[n] + 1);
+        for (int i = pnt - 1; i > 0; i--) {
+            figrobotpos.linedata[n][2*i] = figrobotpos.linedata[n][2*i - 2];
+            figrobotpos.linedata[n][2*i + 1] = figrobotpos.linedata[n][2*i - 1];
+        }
+        
+        figrobotpos.linedata[n][0] = (float)(d->time);
+        figrobotpos.linedata[n][1] = (float)(yaw);
+        figrobotpos.linepnt[n] = pnt;
+    }
 }
 
 // show robot position figure
@@ -1628,18 +1659,29 @@ void robotposshow(mjrRect rect)
     };
     mjr_figure(viewport, &figrobotpos, &con);
     
-    // Display current XYZ position values as text overlay
+    // Display current XYZ position and yaw values as text overlay
     if (m && d) {
         char pos_text[200];
-        sprintf(pos_text, "X: %.3f\nY: %.3f\nZ: %.3f", 
-                d->qpos[0], d->qpos[1], d->qpos[2]);
+        double yaw = 0.0;
+        
+        // Compute yaw from quaternion if available
+        if (m->nq >= 7) {
+            double w = d->qpos[3];
+            double x = d->qpos[4];
+            double y = d->qpos[5];
+            double z = d->qpos[6];
+            yaw = atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z));
+        }
+        
+        sprintf(pos_text, "X: %.3f\nY: %.3f\nZ: %.3f\nYaw: %.3f", 
+                d->qpos[0], d->qpos[1], d->qpos[2], yaw);
         
         // Create a small rectangle for text overlay at top-left inside the graph
         mjrRect text_rect = {
             viewport.left + 75,  // left side with small margin
             viewport.bottom + viewport.height - 115, // top of graph
             120,
-            60
+            80  // Increased height to fit yaw
         };
         mjr_overlay(mjFONT_NORMAL, mjGRID_TOPLEFT, text_rect, "Position", pos_text, &con);
     }
