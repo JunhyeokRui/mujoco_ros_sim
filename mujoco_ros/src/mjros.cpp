@@ -117,8 +117,31 @@ void sim_command_callback(const std_msgs::StringConstPtr &msg)
     else if (msg->data == "pause")
     {
         //c_pause();
+        bool was_paused = !settings.run;  // Check if we were paused before
         settings.run = !settings.run;
-        std::cout << "SIM PAUSED by msg" << std::endl;
+        
+        if (was_paused && settings.run)
+        {
+            // Simulation resumed from pause - automatically activate init yaw and state estimation
+            std::cout << "SIM RESUMED from pause - Auto-activating init yaw and state estimation" << std::endl;
+            
+            // Publish init yaw command
+            std_msgs::String init_yaw_msg;
+            init_yaw_msg.data = "inityaw";
+            tocabi_command_pub.publish(init_yaw_msg);
+            
+            // Small delay to ensure init yaw is processed first
+            ros::Duration(0.01).sleep();
+            
+            // Publish state estimation command (this also triggers init yaw internally)
+            std_msgs::String state_est_msg;
+            state_est_msg.data = "stateestimation";
+            tocabi_command_pub.publish(state_est_msg);
+        }
+        else
+        {
+            std::cout << "SIM PAUSED by msg" << std::endl;
+        }
     }
     else if (msg->data == "mjreset")
     {
@@ -153,6 +176,25 @@ void rosPollEvents()
     {
         c_reset();
         reset_request = false;
+    }
+}
+
+// target velocity callback
+void target_vel_callback(const std_msgs::Float32MultiArrayConstPtr& msg)
+{
+    if (msg->data.size() >= 3) {
+        target_vel_x = msg->data[0];
+        target_vel_y = msg->data[1];
+        target_vel_z = msg->data.size() > 2 ? msg->data[2] : 0.0f;
+        ROS_DEBUG("Target velocities updated: Vx=%.3f, Vy=%.3f, Vz=%.3f", 
+                 target_vel_x, target_vel_y, target_vel_z);
+    }
+    if (msg->data.size() >= 6) {
+        target_ang_vel_x = msg->data[3];
+        target_ang_vel_y = msg->data[4];
+        target_ang_vel_z = msg->data[5];
+        ROS_DEBUG("Target angular velocities updated: Wx=%.3f, Wy=%.3f, Wz=%.3f", 
+                 target_ang_vel_x, target_ang_vel_y, target_ang_vel_z);
     }
 }
 
@@ -1152,7 +1194,7 @@ void basevelinit(void)
     figbasevel.flg_ticklabel[0] = 1;  // show x-axis tick labels
     figbasevel.flg_ticklabel[1] = 1;  // show y-axis tick labels
 
-    strcpy(figbasevel.title, "Base Linear Velocity");
+    strcpy(figbasevel.title, "Base Linear Velocity (Local Frame)");
     strcpy(figbasevel.xlabel, "Time (s)");
     strcpy(figbasevel.yformat, "%.2f");
 
@@ -1181,13 +1223,35 @@ void basevelinit(void)
     figbasevel.linergb[2][2] = 1.0f;
     strcpy(figbasevel.linename[2], "Vz");
 
-    // initialize line data with negative x values
+    // set line colors for target velocities (dashed style via different colors)
+    // Target X: Light Red, Target Y: Light Green, Target Z: Light Blue
+    figbasevel.linergb[3][0] = 1.0f;  // Target X - light red
+    figbasevel.linergb[3][1] = 0.6f;
+    figbasevel.linergb[3][2] = 0.6f;
+    strcpy(figbasevel.linename[3], "Target Vx");
+
+    figbasevel.linergb[4][0] = 0.6f;  // Target Y - light green
+    figbasevel.linergb[4][1] = 1.0f;
+    figbasevel.linergb[4][2] = 0.6f;
+    strcpy(figbasevel.linename[4], "Target Vy");
+
+    figbasevel.linergb[5][0] = 0.6f;  // Target Z - light blue
+    figbasevel.linergb[5][1] = 0.8f;
+    figbasevel.linergb[5][2] = 1.0f;
+    strcpy(figbasevel.linename[5], "Target Vz");
+
+    // initialize line data for actual velocities (lines 0-2)
     for (int i = 0; i < 3; i++) {
         for (int j = 0; j < mjMAXLINEPNT; j++) {
             figbasevel.linedata[i][2*j] = (float)(-j * 0.01);
             figbasevel.linedata[i][2*j+1] = 0.0f;
         }
         figbasevel.linepnt[i] = mjMAXLINEPNT;
+    }
+    
+    // initialize target velocity lines (lines 3-5) - start with 0 points, will be enabled as data arrives
+    for (int i = 3; i < 6; i++) {
+        figbasevel.linepnt[i] = 0;  // Start disabled, will be enabled when data arrives
     }
 }
 
@@ -1202,11 +1266,31 @@ void basevelupdate(void)
     figbasevel.range[0][1] = d->time;
 
     // The base body is typically body 1 (body 0 is world)
-    // Its velocity starts at qvel[0:3] for linear velocity (vx, vy, vz)
+    // Its velocity starts at qvel[0:3] for linear velocity (vx, vy, vz) in GLOBAL frame
     // For floating base robots, qvel starts with base velocities
-    // qvel[0:3] = linear velocity (vx, vy, vz)
-    // qvel[3:6] = angular velocity (wx, wy, wz)
-
+    // qvel[0:3] = linear velocity (vx, vy, vz) in global frame
+    // qvel[3:6] = angular velocity (wx, wy, wz) in body frame
+    
+    // Get base body quaternion from xquat (body 1, format: w, x, y, z)
+    // xquat[body_id * 4 + 0/1/2/3] gives w/x/y/z components
+    int base_body_id = 1;  // Base body is typically body 1
+    double base_quat[4];
+    base_quat[0] = d->xquat[base_body_id * 4 + 0];  // w
+    base_quat[1] = d->xquat[base_body_id * 4 + 1];  // x
+    base_quat[2] = d->xquat[base_body_id * 4 + 2];  // y
+    base_quat[3] = d->xquat[base_body_id * 4 + 3];  // z
+    
+    // Get global linear velocity
+    double global_lin_vel[3] = {d->qvel[0], d->qvel[1], d->qvel[2]};
+    
+    // Transform global linear velocity to local (body) frame
+    // Local frame velocity = quat_conjugate * global_velocity
+    // Using Eigen for quaternion operations (already included)
+    Eigen::Quaterniond q(base_quat[0], base_quat[1], base_quat[2], base_quat[3]);
+    Eigen::Vector3d global_vel(global_lin_vel[0], global_lin_vel[1], global_lin_vel[2]);
+    Eigen::Vector3d local_vel = q.conjugate() * global_vel;  // Transform to body frame
+    
+    // Update actual velocities in LOCAL frame (lines 0-2)
     for (int n = 0; n < 3; n++) {  // X, Y, Z components
         // shift existing data points backward
         int pnt = mjMIN(maxpnt, figbasevel.linepnt[n] + 1);
@@ -1215,10 +1299,31 @@ void basevelupdate(void)
             figbasevel.linedata[n][2*i + 1] = figbasevel.linedata[n][2*i - 1];
         }
 
-        // add new data point at front
+        // add new data point at front (in local frame)
         figbasevel.linedata[n][0] = (float)(d->time);
-        figbasevel.linedata[n][1] = (float)(d->qvel[n]);  // vx, vy, vz
+        figbasevel.linedata[n][1] = (float)(local_vel(n));  // Local frame vx, vy, vz
         figbasevel.linepnt[n] = pnt;
+    }
+
+    // Update target velocities (lines 3-5)
+    float target_vels[3] = {target_vel_x, target_vel_y, target_vel_z};
+    for (int n = 0; n < 3; n++) {
+        int line_idx = n + 3;  // lines 3, 4, 5 for target velocities
+        
+        // Calculate new point count (cap at maxpnt)
+        int current_pnt = figbasevel.linepnt[line_idx];
+        int pnt = mjMIN(maxpnt, current_pnt + 1);
+        
+        // Shift existing data points backward
+        for (int i = pnt - 1; i > 0; i--) {
+            figbasevel.linedata[line_idx][2*i] = figbasevel.linedata[line_idx][2*i - 2];
+            figbasevel.linedata[line_idx][2*i + 1] = figbasevel.linedata[line_idx][2*i - 1];
+        }
+
+        // Add new data point at front
+        figbasevel.linedata[line_idx][0] = (float)(d->time);
+        figbasevel.linedata[line_idx][1] = target_vels[n];
+        figbasevel.linepnt[line_idx] = pnt;
     }
 }
 
@@ -1248,7 +1353,7 @@ void baseangvelinit(void)
     figbaseangvel.flg_ticklabel[0] = 1;  // show x-axis tick labels
     figbaseangvel.flg_ticklabel[1] = 1;  // show y-axis tick labels
 
-    strcpy(figbaseangvel.title, "Base Angular Velocity");
+    strcpy(figbaseangvel.title, "Base Angular Velocity (Local Frame)");
     strcpy(figbaseangvel.xlabel, "Time (s)");
     strcpy(figbaseangvel.yformat, "%.2f");
 
@@ -1277,13 +1382,35 @@ void baseangvelinit(void)
     figbaseangvel.linergb[2][2] = 1.0f;
     strcpy(figbaseangvel.linename[2], "Wz (Yaw)");
 
-    // initialize line data with negative x values
+    // set line colors for target angular velocities
+    // Target Roll: Light Red, Target Pitch: Light Green, Target Yaw: Light Blue
+    figbaseangvel.linergb[3][0] = 1.0f;  // Target Roll - light red
+    figbaseangvel.linergb[3][1] = 0.6f;
+    figbaseangvel.linergb[3][2] = 0.6f;
+    strcpy(figbaseangvel.linename[3], "Target Wx");
+
+    figbaseangvel.linergb[4][0] = 0.6f;  // Target Pitch - light green
+    figbaseangvel.linergb[4][1] = 1.0f;
+    figbaseangvel.linergb[4][2] = 0.6f;
+    strcpy(figbaseangvel.linename[4], "Target Wy");
+
+    figbaseangvel.linergb[5][0] = 0.6f;  // Target Yaw - light blue
+    figbaseangvel.linergb[5][1] = 0.8f;
+    figbaseangvel.linergb[5][2] = 1.0f;
+    strcpy(figbaseangvel.linename[5], "Target Wz");
+
+    // initialize line data for actual angular velocities (lines 0-2)
     for (int i = 0; i < 3; i++) {
         for (int j = 0; j < mjMAXLINEPNT; j++) {
             figbaseangvel.linedata[i][2*j] = (float)(-j * 0.01);
             figbaseangvel.linedata[i][2*j+1] = 0.0f;
         }
         figbaseangvel.linepnt[i] = mjMAXLINEPNT;
+    }
+    
+    // initialize target angular velocity lines (lines 3-5) - start with 0 points, will be enabled as data arrives
+    for (int i = 3; i < 6; i++) {
+        figbaseangvel.linepnt[i] = 0;  // Start disabled, will be enabled when data arrives
     }
 }
 
@@ -1301,6 +1428,7 @@ void baseangvelupdate(void)
     // qvel[0:3] = linear velocity (vx, vy, vz)
     // qvel[3:6] = angular velocity (wx, wy, wz)
 
+    // Update actual angular velocities (lines 0-2)
     for (int n = 0; n < 3; n++) {  // Roll, Pitch, Yaw rates
         // shift existing data points backward
         int pnt = mjMIN(maxpnt, figbaseangvel.linepnt[n] + 1);
@@ -1313,6 +1441,27 @@ void baseangvelupdate(void)
         figbaseangvel.linedata[n][0] = (float)(d->time);
         figbaseangvel.linedata[n][1] = (float)(d->qvel[3 + n]);  // wx, wy, wz
         figbaseangvel.linepnt[n] = pnt;
+    }
+
+    // Update target angular velocities (lines 3-5)
+    float target_ang_vels[3] = {target_ang_vel_x, target_ang_vel_y, target_ang_vel_z};
+    for (int n = 0; n < 3; n++) {
+        int line_idx = n + 3;  // lines 3, 4, 5 for target angular velocities
+        
+        // Calculate new point count (cap at maxpnt)
+        int current_pnt = figbaseangvel.linepnt[line_idx];
+        int pnt = mjMIN(maxpnt, current_pnt + 1);
+        
+        // Shift existing data points backward
+        for (int i = pnt - 1; i > 0; i--) {
+            figbaseangvel.linedata[line_idx][2*i] = figbaseangvel.linedata[line_idx][2*i - 2];
+            figbaseangvel.linedata[line_idx][2*i + 1] = figbaseangvel.linedata[line_idx][2*i - 1];
+        }
+
+        // Add new data point at front
+        figbaseangvel.linedata[line_idx][0] = (float)(d->time);
+        figbaseangvel.linedata[line_idx][1] = target_ang_vels[n];
+        figbaseangvel.linepnt[line_idx] = pnt;
     }
 }
 
@@ -1344,15 +1493,15 @@ void actionrateinit(void)
 
     strcpy(figactionrate.title, "Action Rate (Vibration) - OK");
     strcpy(figactionrate.xlabel, "Time (s)");
-    strcpy(figactionrate.yformat, "%.1f");
+    strcpy(figactionrate.yformat, "%.0f");  // Show integers for better readability
 
     figactionrate.gridsize[0] = 5;
     figactionrate.gridsize[1] = 5;
 
     figactionrate.range[0][0] = 0;
     figactionrate.range[0][1] = 5;  // 5 seconds of history
-    figactionrate.range[1][0] = -100;
-    figactionrate.range[1][1] = 100;
+    figactionrate.range[1][0] = -2000;  // Updated range to show values up to 2000
+    figactionrate.range[1][1] = 2000;
 
     // set line colors (same as action graph for consistency)
     const float colors[10][3] = {
@@ -1422,8 +1571,9 @@ void actionrateupdate(void)
     }
 
     // Vibration detection thresholds
-    const double VIBRATION_WARNING_THRESHOLD = 50.0;  // warning level
-    const double VIBRATION_CRITICAL_THRESHOLD = 100.0; // critical level
+    // Based on observations: ~1000 is fine, >1500 indicates vibration
+    const double VIBRATION_WARNING_THRESHOLD = 700.0;  // warning level (getting high)
+    const double VIBRATION_CRITICAL_THRESHOLD = 1300.0; // critical level (vibration occurs)
 
     // Track vibrating actuators
     bool has_warning = false;
@@ -1438,7 +1588,7 @@ void actionrateupdate(void)
         const char* actuator_name = mj_id2name(m, mjOBJ_ACTUATOR, n);
         if (actuator_name) {
             char name[50];
-            snprintf(name, sizeof(name), "%s (rate)", actuator_name);
+            snprintf(name, sizeof(name), "%s", actuator_name);
             strcpy(figactionrate.linename[n], name);
         }
 
@@ -2525,9 +2675,29 @@ void uiEvent(mjuiState *state)
         case ' ': // Mode
             if (m)
             {
+                bool was_paused = !settings.run;  // Check if we were paused before
                 settings.run = 1 - settings.run;
                 pert.active = 0;
                 mjui_update(-1, -1, &ui0, state, &con);
+                
+                if (was_paused && settings.run)
+                {
+                    // Simulation resumed from pause via spacebar - automatically activate init yaw and state estimation
+                    std::cout << "SIM RESUMED from pause (spacebar) - Auto-activating init yaw and state estimation" << std::endl;
+                    
+                    // Publish init yaw command
+                    std_msgs::String init_yaw_msg;
+                    init_yaw_msg.data = "inityaw";
+                    tocabi_command_pub.publish(init_yaw_msg);
+                    
+                    // Small delay to ensure init yaw is processed first
+                    ros::Duration(0.01).sleep();
+                    
+                    // Publish state estimation command (this also triggers init yaw internally)
+                    std_msgs::String state_est_msg;
+                    state_est_msg.data = "stateestimation";
+                    tocabi_command_pub.publish(state_est_msg);
+                }
             }
             break;
 

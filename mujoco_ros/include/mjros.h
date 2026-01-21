@@ -25,7 +25,9 @@
 #include <std_msgs/Float32.h>
 #include <std_msgs/Float32MultiArray.h>
 #include <sensor_msgs/JointState.h>
+#include <sensor_msgs/Joy.h>
 #include <tf/transform_datatypes.h>
+#include <tocabi_msgs/TaskCommand.h>
 
 #include <deque>
 
@@ -311,6 +313,8 @@ ros::Subscriber joint_init;
 ros::Subscriber sim_command_sub;
 ros::Publisher sim_command_pub;
 ros::Publisher sim_status_pub;
+ros::Publisher tocabi_command_pub;
+ros::Publisher task_command_pub;
 
 // apply external force
 ros::Subscriber force_apply_sub;
@@ -323,6 +327,16 @@ mjvGeom* arrow;
 void arrowshow(mjvGeom* arrow);
 void makeArrow(mjvGeom* arrow);
 void force_apply_callback(const mujoco_ros_msgs::applyforce &msg);
+
+// target velocity subscriber
+ros::Subscriber target_vel_sub;
+void target_vel_callback(const std_msgs::Float32MultiArrayConstPtr& msg);
+float target_vel_x = 0.0f;
+float target_vel_y = 0.0f;
+float target_vel_z = 0.0f;
+float target_ang_vel_x = 0.0f;
+float target_ang_vel_y = 0.0f;
+float target_ang_vel_z = 0.0f;
 
 //mujoco_ros_msgs::JointState joint_state_msg_;
 //mujoco_ros_msgs::JointSet joint_set_msg_;
@@ -348,6 +362,7 @@ bool controller_init_check = true;
 bool reset_request = false;
 
 bool pause_check = true;
+bool sim_was_paused = false;  // Track previous pause state for auto-init on resume
 
 bool pub_total_mode = false;
 
